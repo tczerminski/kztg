@@ -299,24 +299,54 @@ def split_for_tts(text: str) -> list[str]:
 
 
 def translate_title_summary(title: str, summary: str, lang_code: str) -> dict:
-    """Translate only title and summary (no transcript). Used when skipping TTS."""
+    """Translate only title and summary (no transcript), validated with retries."""
     lang_name = LANG_NAMES[lang_code]
-    resp = client.chat.completions.create(
-        model="gpt-4.1-mini",
-        messages=[
-            {
-                "role": "system",
-                "content": (
-                    f"Translate the following sermon title and description to {lang_name}. "
-                    "Return a JSON object with keys 'title' and 'summary'."
-                ),
-            },
-            {"role": "user", "content": json.dumps({"title": title, "summary": summary})},
-        ],
-        response_format={"type": "json_object"},
-    )
-    result = json.loads(resp.choices[0].message.content)
-    return {"title": result.get("title", title), "summary": result.get("summary", summary)}
+    best: dict | None = None
+    best_issues: tuple[list[str], list[str]] | None = None
+    for attempt in range(1, TRANSLATION_MAX_ATTEMPTS + 1):
+        resp = client.chat.completions.create(
+            model="gpt-4.1-mini",
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        f"Translate the following sermon title and description to {lang_name}. "
+                        f"Write only in {lang_name}; never use Chinese or Japanese characters. "
+                        "Return a JSON object with keys 'title' and 'summary'."
+                    ),
+                },
+                {"role": "user", "content": json.dumps({"title": title, "summary": summary}, ensure_ascii=False)},
+            ],
+            response_format={"type": "json_object"},
+            # A title + summary is a few hundred tokens; the cap stops a
+            # degenerate repetition loop from running on for 100k+ chars.
+            max_tokens=2000,
+        )
+        try:
+            result = json.loads(resp.choices[0].message.content or "")
+            out = {"title": str(result["title"]).strip(), "summary": str(result["summary"]).strip()}
+        except (json.JSONDecodeError, KeyError, TypeError) as e:
+            fatal, minor, out = [f"invalid JSON ({type(e).__name__})"], [], None
+        else:
+            fatal, minor = [], []
+            for key, src in (("title", title), ("summary", summary)):
+                f_, m_ = validate_translation(src, out[key])
+                fatal += [f"{key}: {x}" for x in f_]
+                minor += [f"{key}: {x}" for x in m_]
+        if out is not None and (best_issues is None or (len(fatal), len(minor)) < tuple(map(len, best_issues))):
+            best, best_issues = out, (fatal, minor)
+        if out is not None and not fatal and not minor:
+            break
+        log_info(f"  ! {lang_code.upper()} title/summary attempt {attempt} rejected: " + "; ".join(fatal + minor))
+
+    if best is None or best_issues is None or best_issues[0]:
+        raise RuntimeError(
+            f"{lang_code.upper()} title/summary translation failed validation "
+            f"after {TRANSLATION_MAX_ATTEMPTS} attempts"
+        )
+    if best_issues[1]:
+        log_info(f"  ! {lang_code.upper()} title/summary accepted with: {'; '.join(best_issues[1])}")
+    return best
 
 
 TRANSLATION_MAX_ATTEMPTS = 3
@@ -362,21 +392,7 @@ def translate_for_lang(transcript: str, title: str, summary: str, lang_code: str
     """Translate transcript, title and summary to target language."""
     lang_name = LANG_NAMES[lang_code]
 
-    meta_resp = client.chat.completions.create(
-        model="gpt-4.1-mini",
-        messages=[
-            {
-                "role": "system",
-                "content": (
-                    f"Translate the following sermon title and description to {lang_name}. "
-                    "Return a JSON object with keys 'title' and 'summary'."
-                ),
-            },
-            {"role": "user", "content": json.dumps({"title": title, "summary": summary})},
-        ],
-        response_format={"type": "json_object"},
-    )
-    meta_translated = json.loads(meta_resp.choices[0].message.content)
+    meta_translated = translate_title_summary(title, summary, lang_code)
 
     paragraphs = transcript.split("\n\n")
     translation_chunks: list[str] = []
