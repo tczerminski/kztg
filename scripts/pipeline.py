@@ -319,6 +319,45 @@ def translate_title_summary(title: str, summary: str, lang_code: str) -> dict:
     return {"title": result.get("title", title), "summary": result.get("summary", summary)}
 
 
+TRANSLATION_MAX_ATTEMPTS = 3
+# Observed full-transcript length ratios (translation / pl) across all sermons:
+# 0.56–1.15. Bounds are deliberately wide — they only catch gross failures
+# (truncation, runaway generation), not stylistic variance.
+TRANSLATION_MIN_RATIO = 0.35
+TRANSLATION_MAX_RATIO = 1.8
+_CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff]")
+# Any 1–20 char unit repeated 15+ times back to back = degenerate output loop.
+_REPEAT_RE = re.compile(r"(.{1,20}?)\1{15,}", re.S)
+
+
+def validate_translation(source: str, translated: str) -> tuple[list[str], list[str]]:
+    """Return (fatal, minor) issues for one translated chunk.
+
+    Fatal: empty, length ratio far outside normal, or a repetition loop — the
+    text is unusable for TTS. Minor: stray CJK characters (gpt-4.1-mini leaks
+    single Chinese words into Tamil fairly often) — worth a retry, tolerable
+    if retries don't help.
+    """
+    fatal: list[str] = []
+    minor: list[str] = []
+    if not translated:
+        return ["empty output"], minor
+    # Ratio is noisy on tiny chunks (e.g. a trailing "Amen."), so use an
+    # absolute cap there instead.
+    if len(source) >= 500:
+        ratio = len(translated) / len(source)
+        if not TRANSLATION_MIN_RATIO <= ratio <= TRANSLATION_MAX_RATIO:
+            fatal.append(f"length ratio {ratio:.2f}")
+    elif len(translated) > len(source) * 3 + 200:
+        fatal.append(f"length {len(translated)} for {len(source)}-char source")
+    # Skip if the source itself repeats (e.g. a chanted "Amen" in the transcript).
+    if (m := _REPEAT_RE.search(translated)) and not _REPEAT_RE.search(source):
+        fatal.append(f"repetition loop {m.group(1)!r}×{len(m.group(0)) // len(m.group(1))}")
+    if cjk := _CJK_RE.findall(translated):
+        minor.append(f"{len(cjk)} CJK chars ({''.join(cjk[:10])})")
+    return fatal, minor
+
+
 def translate_for_lang(transcript: str, title: str, summary: str, lang_code: str) -> dict:
     """Translate transcript, title and summary to target language."""
     lang_name = LANG_NAMES[lang_code]
@@ -353,21 +392,46 @@ def translate_for_lang(transcript: str, title: str, summary: str, lang_code: str
         translation_chunks.append(current)
 
     translated_parts: list[str] = []
-    for chunk in translation_chunks:
-        resp = client.chat.completions.create(
-            model="gpt-4.1-mini",
-            messages=[
-                {
-                    "role": "system",
-                    "content": (
-                        f"Translate this sermon transcript segment to {lang_name}. "
-                        "Preserve the preaching style and tone. Return only the translation."
-                    ),
-                },
-                {"role": "user", "content": chunk},
-            ],
-        )
-        translated_parts.append(resp.choices[0].message.content.strip())
+    for i, chunk in enumerate(translation_chunks):
+        best: str | None = None
+        best_issues: tuple[list[str], list[str]] | None = None
+        for attempt in range(1, TRANSLATION_MAX_ATTEMPTS + 1):
+            resp = client.chat.completions.create(
+                model="gpt-4.1-mini",
+                messages=[
+                    {
+                        "role": "system",
+                        "content": (
+                            f"Translate this sermon transcript segment to {lang_name}. "
+                            "Preserve the preaching style and tone. "
+                            f"Write only in {lang_name}; never use Chinese or Japanese characters. "
+                            "Return only the translation."
+                        ),
+                    },
+                    {"role": "user", "content": chunk},
+                ],
+            )
+            out = (resp.choices[0].message.content or "").strip()
+            fatal, minor = validate_translation(chunk, out)
+            if best_issues is None or (len(fatal), len(minor)) < tuple(map(len, best_issues)):
+                best, best_issues = out, (fatal, minor)
+            if not fatal and not minor:
+                break
+            log_info(
+                f"  ! {lang_code.upper()} chunk {i + 1} attempt {attempt} rejected: "
+                + "; ".join(fatal + minor)
+            )
+
+        assert best is not None and best_issues is not None
+        fatal, minor = best_issues
+        if fatal:
+            raise RuntimeError(
+                f"{lang_code.upper()} translation of chunk {i + 1} failed validation "
+                f"after {TRANSLATION_MAX_ATTEMPTS} attempts: {'; '.join(fatal)}"
+            )
+        if minor:
+            log_info(f"  ! {lang_code.upper()} chunk {i + 1} accepted with: {'; '.join(minor)}")
+        translated_parts.append(best)
 
     return {
         "title": meta_translated.get("title", title),
