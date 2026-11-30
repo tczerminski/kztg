@@ -353,7 +353,7 @@ TRANSLATION_MAX_ATTEMPTS = 3
 # Observed full-transcript length ratios (translation / pl) across all sermons:
 # 0.56–1.15. Bounds are deliberately wide — they only catch gross failures
 # (truncation, runaway generation), not stylistic variance.
-TRANSLATION_MIN_RATIO = 0.35
+TRANSLATION_MIN_RATIO = 0.5
 TRANSLATION_MAX_RATIO = 1.8
 _CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff]")
 # Any 1–20 char unit repeated 15+ times back to back = degenerate output loop.
